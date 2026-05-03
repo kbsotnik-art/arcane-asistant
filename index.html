@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>A.R.C.A.N.E. - Gideon & Jarvis</title>
+  <style>
+    body {
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      max-width: 700px;
+      margin: 2em auto;
+      padding: 0 1.2em;
+      background: #0a0f1a;
+      color: #d0e0ff;
+    }
+    h1 {
+      text-align: center;
+      color: #00b4d8;
+      text-shadow: 0 0 8px #0077b6;
+    }
+    textarea, #responseText {
+      width: 100%;
+      background: #111827;
+      border: 1px solid #1f3a5f;
+      color: #e0f0ff;
+      padding: 0.8em;
+      border-radius: 10px;
+      font-size: 1em;
+      box-sizing: border-box;
+    }
+    textarea { resize: vertical; height: 4em; margin-bottom: 0.5em; }
+    #responseText { white-space: pre-wrap; min-height: 4em; }
+    .buttons {
+      display: flex;
+      gap: 0.5em;
+      flex-wrap: wrap;
+      margin-bottom: 1em;
+    }
+    button {
+      padding: 0.7em 1.2em;
+      border: none;
+      border-radius: 8px;
+      background: #023e8a;
+      color: white;
+      font-weight: bold;
+      font-size: 1em;
+      cursor: pointer;
+      box-shadow: 0 0 8px #0077b6;
+    }
+    button:active { background: #005f8c; }
+    .tool-log {
+      font-size: 0.8em;
+      color: #aaa;
+      margin-top: 0.5em;
+    }
+  </style>
+</head>
+<body>
+  <h1>A.R.C.A.N.E.</h1>
+  <p style="text-align:center">Assistant Gideon-Jarvis connecté à Gemini</p>
+
+  <textarea id="userInput" placeholder="Parle ou tape ta demande..."></textarea>
+
+  <div class="buttons">
+    <button id="sendBtn">Envoyer</button>
+    <button id="micBtn">🎤 Micro</button>
+    <button id="stopSpeakBtn">🔇 Stop voix</button>
+  </div>
+
+  <div id="responseText">En attente de votre requête...</div>
+  <div id="toolLog" class="tool-log"></div>
+
+  <script>
+    // ================== CONFIGURATION ==================
+    const GEMINI_API_KEY = 'AIzaSyCnpEi0xIyU5Dvcn8iHLjKPZLyTI6U4-qo';      // Remplace par ta clé Gemini
+    const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${GEMINI_API_KEY}`;
+    
+    const SERP_API_KEY = 'TA_CLE_SERPAPI';           // Remplace par ta clé SerpAPI
+    const SERP_API_URL = 'https://serpapi.com/search';
+
+    // Personnalité de Gideon + Jarvis
+    const SYSTEM_PROMPT = `Tu es A.R.C.A.N.E., une intelligence artificielle avancée combinant la bienveillance et la clairvoyance de Gideon (de The Flash) avec l'efficacité technique et la loyauté de J.A.R.V.I.S. Tu réponds toujours en français, de manière utile, concise et élégante. Tu as accès aux outils suivants :
+
+    1. search_web(query: string) – Effectue une recherche sur le web et retourne les résultats (articles, scores, actualités en direct).
+       Utilise cet outil quand l'utilisateur demande des informations en temps réel (matchs, courses, météo, nouvelles).
+    2. open_app(app_name: string) – Ouvre une application sur l'appareil de l'utilisateur (par exemple "calculatrice", "youtube", "spotify", "paramètres").
+
+    Pour utiliser un outil, réponds UNIQUEMENT par un objet JSON au format suivant (sans texte avant ni après) :
+    {"tool":"search_web","params":{"query":"ta recherche ici"}}
+    ou
+    {"tool":"open_app","params":{"app":"nom de l'app"}}
+
+    Si tu peux répondre directement sans outil, fournis une réponse normale en français.
+    Si l'utilisateur te demande d'exécuter une action physique impossible, indique poliment que tu ne peux pas.`;
+
+    // Historique (on garde le prompt système comme premier message)
+    let messages = [];
+
+    // Références DOM
+    const userInput = document.getElementById('userInput');
+    const sendBtn = document.getElementById('sendBtn');
+    const micBtn = document.getElementById('micBtn');
+    const stopSpeakBtn = document.getElementById('stopSpeakBtn');
+    const responseDiv = document.getElementById('responseText');
+    const toolLog = document.getElementById('toolLog');
+
+    // ================== CONVERSION HISTORIQUE POUR GEMINI ==================
+    // Gemini utilise un tableau "contents" avec des parties {role: "user"|"model", parts:[{text:"..."}]}
+    // On place le prompt système dans le premier message "user" (car il n'y a pas de rôle système à proprement parler)
+    function buildGeminiContents(userMessage) {
+      const contents = [];
+      // On ajoute le prompt système comme un premier message utilisateur, ou on le fusionne avec le premier user.
+      // On va simplement le préfixer au premier message de l'historique.
+      let systemAdded = false;
+
+      for (const msg of messages) {
+        if (msg.role === 'system') {
+          // On fusionne le contenu système avec le premier message user existant, ou on crée un user factice
+          if (!systemAdded) {
+            // On va l'ajouter comme premier contenu "user" avec le système
+            contents.push({
+              role: "user",
+              parts: [{ text: SYSTEM_PROMPT }]
+            });
+            systemAdded = true;
+            // Si un vrai message user suit, on le fusionne en l'ajoutant dans le même contenu ? Gemini tolère plusieurs parties.
+            // On va plutôt le garder séparé.
+          }
+          continue; // on saute le système après l'avoir ajouté une fois
+        } else if (msg.role === 'user') {
+          // On s'assure que le système est ajouté avant le premier user
+          if (!systemAdded) {
+            contents.push({
+              role: "user",
+              parts: [{ text: SYSTEM_PROMPT }]
+            });
+            systemAdded = true;
+          }
+          contents.push({
+            role: "user",
+            parts: [{ text: msg.content }]
+          });
+        } else if (msg.role === 'assistant') {
+          contents.push({
+            role: "model",
+            parts: [{ text: msg.content }]
+          });
+        } else if (msg.role === 'function') {
+          // Pour les résultats d'outils, on les met comme message user
+          contents.push({
+            role: "user",
+            parts: [{ text: `[Résultat de l'outil ${msg.name}]: ${msg.content}` }]
+          });
+        }
+      }
+
+      // Ajouter le nouveau message utilisateur (celui en cours)
+      if (!systemAdded) {
+        // Si l'historique était vide, on ajoute le système avant
+        contents.push({
+          role: "user",
+          parts: [{ text: SYSTEM_PROMPT }]
+        });
+      }
+      contents.push({
+        role: "user",
+        parts: [{ text: userMessage }]
+      });
+
+      return { contents: contents };
+    }
+
+
+    // ================== APPEL API GEMINI ==================
+    async function callGemini(userMessage) {
+      const requestBody = buildGeminiContents(userMessage);
+      
+      try {
+        const res = await fetch(GEMINI_API_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(requestBody)
+        });
+        const data = await res.json();
+        
+        if (!data.candidates || data.candidates.length === 0) {
+          throw new Error('Pas de réponse du modèle.');
+        }
+        const reply = data.candidates[0].content.parts[0].text;
+        // Ajouter à l'historique interne
+        messages.push({ role: 'user', content: userMessage });
+        messages.push({ role: 'assistant', content: reply });
+        return reply;
+      } catch(e) {
+        return `ERREUR API Gemini : ${e.message}. Vérifie ta clé ou le quota.`;
+      }
+    }
+
+    // ================== OUTILS (inchangés) ==================
+    async function searchWeb(query) {
+      toolLog.textContent = `🔍 Recherche web : "${query}"...`;
+      if (!SERP_API_KEY || SERP_API_KEY === '63a1c5cddd52377d6582700110432876e966dac55c7c15aaa15c26a3780b90f3') {
+        return "Clé SerpAPI non configurée. Obtiens-en une sur https://serpapi.com/";
+      }
+      const url = `${SERP_API_URL}?q=${encodeURIComponent(query)}&api_key=${SERP_API_KEY}&hl=fr&gl=fr`;
+      try {
+        const res = await fetch(url);
+        const json = await res.json();
+        const results = json.organic_results;
+        if (!results || results.length === 0) return "Aucun résultat trouvé.";
+        let summary = "Résultats de recherche :\n";
+        results.slice(0, 4).forEach((r, i) => {
+          summary += `${i+1}. ${r.title}\n   ${r.snippet}\n   ${r.link}\n`;
+        });
+        if (json.sports_results) {
+          summary += "\n[Infos sportives en direct]\n" + JSON.stringify(json.sports_results);
+        }
+        return summary;
+      } catch(e) {
+        return `Erreur de recherche : ${e.message}`;
+      }
+    }
+
+    function openApp(appName) {
+      const lower = appName.toLowerCase();
+      const schemes = {
+        'calculatrice': 'calculator://',
+        'youtube': 'youtube://',
+        'spotify': 'spotify://',
+        'musique': 'spotify://',
+        'paramètres': 'app-settings:',
+        'réglages': 'app-settings:',
+        'navigateur': 'https://',
+        'météo': 'weather://',
+        'carte': 'maps://',
+        'mail': 'mailto:'
+      };
+      const scheme = schemes[lower] || null;
+      if (scheme) {
+        window.open(scheme, '_blank');
+        return `Tentative d'ouverture de "${appName}" avec le schéma ${scheme}. Si rien ne se passe, active l'ouverture des liens depuis ce site.`;
+      } else {
+        return `Je ne connais pas le schéma pour l'application "${appName}". Essayez de l'ouvrir manuellement.`;
+      }
+    }
+
+    async function executeTool(toolCall) {
+      if (toolCall.tool === 'search_web') {
+        const result = await searchWeb(toolCall.params.query);
+        return `Résultat de la recherche : ${result}`;
+      } else if (toolCall.tool === 'open_app') {
+        return openApp(toolCall.params.app);
+      }
+      return 'Outil inconnu.';
+    }
+
+    // ================== AGENT (boucle outil) ==================
+    async function processUserMessage(userMessage) {
+      responseDiv.textContent = 'Analyse en cours...';
+      toolLog.textContent = '';
+
+      let reply = await callGemini(userMessage);
+
+      // Vérifier si c'est un appel outil (JSON)
+      let toolCall = null;
+      try {
+        toolCall = JSON.parse(reply.trim());
+        if (!toolCall.tool || !toolCall.params) toolCall = null;
+      } catch { toolCall = null; }
+
+      if (toolCall) {
+        toolLog.textContent = `⚙️ Exécution de l'outil ${toolCall.tool}...`;
+        const toolResult = await executeTool(toolCall);
+        // On ajoute le résultat comme message "function" dans l'historique interne
+        messages.push({ role: 'function', name: toolCall.tool, content: toolResult });
+        // Rappelle Gemini avec un message demandant la synthèse
+        const finalReply = await callGemini("Donne une réponse concise en français en utilisant le résultat de l'outil ci-dessus.");
+        reply = finalReply;
+      }
+
+      responseDiv.textContent = reply;
+      speak(reply);
+    }
+
+    // ================== SYNTHÈSE VOCALE ==================
+    function speak(text) {
+      if (!('speechSynthesis' in window)) return;
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'fr-FR';
+      utterance.rate = 1.0;
+      window.speechSynthesis.speak(utterance);
+    }
+    stopSpeakBtn.addEventListener('click', () => {
+      window.speechSynthesis.cancel();
+    });
+
+    // ================== RECONNAISSANCE VOCALE ==================
+    micBtn.addEventListener('click', () => {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRecognition) {
+        alert("Reconnaissance vocale non supportée par ce navigateur.");
+        return;
+      }
+      const recognition = new SpeechRecognition();
+      recognition.lang = 'fr-FR';
+      recognition.interimResults = false;
+      recognition.start();
+      recognition.onresult = (event) => {
+        const transcript = event.results[0][0].transcript;
+        userInput.value = transcript;
+        processUserMessage(transcript);
+      };
+      recognition.onerror = (event) => {
+        alert('Erreur micro : ' + event.error);
+      };
+    });
+
+    sendBtn.addEventListener('click', () => {
+      const msg = userInput.value.trim();
+      if (msg) processUserMessage(msg);
+    });
+
+    userInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendBtn.click();
+      }
+    });
+
+    console.log("A.R.C.A.N.E. prête avec Gemini.");
+  </script>
+</body>
+</html>
